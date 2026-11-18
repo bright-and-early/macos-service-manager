@@ -1,8 +1,11 @@
 import importlib.util
 import io
+import os
 import plistlib
+import pty
 import tempfile
 import subprocess
+import termios
 import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
@@ -89,6 +92,118 @@ class LaunchctlTests(unittest.TestCase):
         self.assertEqual(info['status'], 'running')
         self.assertIn('Operation not permitted', app.console.file.getvalue())
         self.assertEqual(app.services_data['Test']['example.background']['status'], 'running')
+
+
+class NavigationTests(unittest.TestCase):
+    def setUp(self):
+        self.app = m.ServiceManagerTUI({
+            'First': {'example.first': {'status': 'loaded'}},
+            'Second': {'example.second': {'status': 'disabled'}},
+        })
+        self.app.console = Console(file=io.StringIO(), width=100, height=24)
+
+    def test_category_selection_previews_services_without_enter(self):
+        self.app.console.print(self.app.draw_layout())
+        self.assertIn('example.first', self.app.console.file.getvalue())
+        self.assertEqual(self.app.view_mode, 'categories')
+
+        self.app.handle_input('down')
+        self.app.console.print(self.app.draw_layout())
+        self.assertIn('example.second', self.app.console.file.getvalue())
+        self.assertEqual(self.app.view_mode, 'categories')
+
+    def test_enter_and_right_arrow_focus_services(self):
+        for key in ('enter', 'right'):
+            with self.subTest(key=key):
+                self.app.view_mode = 'categories'
+                self.app.handle_input(key)
+                self.assertEqual(self.app.view_mode, 'services')
+                self.assertEqual(self.app.active_service_index, 0)
+
+    def test_changing_category_resets_service_selection(self):
+        self.app.active_service_index = 4
+        self.app.service_scroll_offset = 4
+        self.app.handle_input('down')
+        self.assertEqual(self.app.active_service_index, 0)
+        self.assertEqual(self.app.service_scroll_offset, 0)
+
+
+class SearchTests(unittest.TestCase):
+    def setUp(self):
+        self.app = m.ServiceManagerTUI({
+            'First': {'example.first': {'status': 'loaded', 'label': 'example.first'}},
+            'Second': {'com.example.SecondHelper': {'status': 'disabled', 'label': 'com.example.SecondHelper'}},
+        })
+        self.app.console = Console(file=io.StringIO(), width=100, height=24)
+
+    def test_search_is_global_case_insensitive_and_opens_match(self):
+        self.app.handle_input('/')
+        for char in 'secondhelper':
+            self.app.handle_input(char)
+        self.assertEqual(self.app.get_search_results(), [('Second', 'com.example.SecondHelper')])
+        self.assertFalse(self.app.exit_app)
+
+        self.app.console.print(self.app.draw_layout())
+        self.assertIn('com.example.SecondHelper', self.app.console.file.getvalue())
+        self.app.handle_input('enter')
+        self.assertFalse(self.app.search_active)
+        self.assertEqual(self.app.view_mode, 'services')
+        self.assertEqual(self.app.active_category_index, 1)
+        self.assertEqual(self.app.get_current_services()[self.app.active_service_index], 'com.example.SecondHelper')
+
+    def test_search_results_can_be_navigated_and_opened_with_right_arrow(self):
+        self.app.handle_input('/')
+        for char in 'example':
+            self.app.handle_input(char)
+        expected_category, expected_service = self.app.get_search_results()[1]
+        self.app.handle_input('down')
+        self.app.handle_input('right')
+        self.assertEqual(self.app.categories[self.app.active_category_index], expected_category)
+        self.assertEqual(self.app.get_current_services()[self.app.active_service_index], expected_service)
+
+    def test_backspace_edits_and_escape_cancels_without_changing_view(self):
+        self.app.view_mode = 'services'
+        self.app.handle_input('/')
+        for char in 'abx':
+            self.app.handle_input(char)
+        self.app.handle_input('backspace')
+        self.assertEqual(self.app.search_query, 'ab')
+        self.app.handle_input('esc')
+        self.assertFalse(self.app.search_active)
+        self.assertEqual(self.app.search_query, '')
+        self.assertEqual(self.app.view_mode, 'services')
+
+
+class KeyboardTests(unittest.TestCase):
+    def test_arrow_keys_and_standalone_escape_are_read_from_real_terminal(self):
+        app = m.ServiceManagerTUI({'Test': {}})
+        master_fd, slave_fd = pty.openpty()
+        attributes = termios.tcgetattr(slave_fd)
+        attributes[3] &= ~(termios.ECHO | termios.ICANON)
+        attributes[6][termios.VMIN] = 1
+        attributes[6][termios.VTIME] = 0
+        termios.tcsetattr(slave_fd, termios.TCSANOW, attributes)
+        input_stream = os.fdopen(os.dup(slave_fd), 'r')
+        setcbreak = m.tty.setcbreak
+        try:
+            with patch.object(m.sys, 'stdin', input_stream):
+                for sequence, expected in (
+                    (b'\x1b[A', 'up'),
+                    (b'\x1b[B', 'down'),
+                    (b'\x1b[D', 'left'),
+                    (b'\x1b[C', 'right'),
+                    (b'\x1b', 'esc'),
+                ):
+                    with self.subTest(expected=expected):
+                        def prepare_terminal(fd):
+                            setcbreak(fd)
+                            os.write(master_fd, sequence)
+                        with patch.object(m.tty, 'setcbreak', side_effect=prepare_terminal):
+                            self.assertEqual(app.read_key(), expected)
+        finally:
+            input_stream.close()
+            os.close(master_fd)
+            os.close(slave_fd)
 
 
 class AccuracyTests(unittest.TestCase):

@@ -7,6 +7,7 @@ import pwd
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 import re
+import select
 import subprocess
 import sys
 import termios
@@ -16,6 +17,7 @@ from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 import threading
 
+from rich import box
 from rich.console import Console
 from rich.layout import Layout
 from rich.live import Live
@@ -5381,6 +5383,15 @@ def categorize_service(service_name: str) -> str:
         return "🧩 Third-Party"
     return "❓ Undocumented"
 
+def strip_leading_emoji(text: str) -> str:
+    """Strip a leading emoji (and any variation selector) plus surrounding spaces.
+
+    Some category emoji use variation selectors and have ambiguous terminal
+    widths, which shifts table column borders by a cell. Removing them from the
+    displayed name keeps the separator perfectly aligned.
+    """
+    return re.sub(r'^[^\x00-\x7F\s]+\s*', '', text) or text
+
 def set_service_enabled(service, domain, enabled):
     """Apply an override in the discovered domain and verify the actual result."""
     prefix = ["sudo", "-n"] if domain == "system" and os.geteuid() != 0 else []
@@ -5437,6 +5448,10 @@ class ServiceManagerTUI:
         self.active_service_index = 0
         self.view_mode = "categories"
         self.exit_app = False
+        self.search_active = False
+        self.search_query = ""
+        self.search_result_index = 0
+        self.search_scroll_offset = 0
         self.category_scroll_offset = 0
         self.service_scroll_offset = 0
         self.details_scroll_offset = 0
@@ -5454,6 +5469,8 @@ class ServiceManagerTUI:
     def _adjust_viewport(self, list_type: str):
         if list_type == 'category':
             active_index, offset_attr, total_items = self.active_category_index, 'category_scroll_offset', len(self.categories)
+        elif list_type == 'search':
+            active_index, offset_attr, total_items = self.search_result_index, 'search_scroll_offset', len(self.get_search_results())
         else:
             active_index, offset_attr, total_items = self.active_service_index, 'service_scroll_offset', len(self.get_current_services())
         
@@ -5481,42 +5498,121 @@ class ServiceManagerTUI:
             key=lambda s: (self.status_sort_order.get(services_in_cat[s]['status'], 99), s)
         )
 
+    def get_search_results(self) -> List[Tuple[str, str]]:
+        """Return services from every category whose name contains the search query."""
+        query = self.search_query.casefold()
+        if not query:
+            return []
+        results = []
+        for category_name, services in self.services_data.items():
+            for service_name, info in services.items():
+                searchable_name = f"{service_name} {info.get('label', '')}".casefold()
+                if query in searchable_name:
+                    results.append((category_name, service_name))
+        return sorted(results, key=lambda result: (result[1].casefold(), result[0]))
+
+    def start_search(self):
+        self.search_active = True
+        self.search_query = ""
+        self.search_result_index = 0
+        self.search_scroll_offset = 0
+        self.details_scroll_offset = 0
+
+    def cancel_search(self):
+        self.search_active = False
+        self.search_query = ""
+        self.search_result_index = 0
+        self.search_scroll_offset = 0
+
+    def select_search_result(self):
+        results = self.get_search_results()
+        if not results:
+            return
+        category_name, service_name = results[self.search_result_index]
+        self.cancel_search()
+        self.active_category_index = self.categories.index(category_name)
+        self.view_mode = "services"
+        self.active_service_index = self.get_current_services().index(service_name)
+        self.service_scroll_offset = 0
+        self.details_scroll_offset = 0
+        self._adjust_viewport('category')
+        self._adjust_viewport('service')
+
+    def handle_search_input(self, key: str):
+        if key == "esc":
+            self.cancel_search()
+        elif key in ("enter", "right"):
+            self.select_search_result()
+        elif key == "backspace":
+            self.search_query = self.search_query[:-1]
+            self.search_result_index = 0
+            self.search_scroll_offset = 0
+        elif key == "up":
+            self.search_result_index = max(0, self.search_result_index - 1)
+        elif key == "down":
+            result_count = len(self.get_search_results())
+            if result_count:
+                self.search_result_index = min(result_count - 1, self.search_result_index + 1)
+        elif len(key) == 1 and key.isprintable():
+            self.search_query += key
+            self.search_result_index = 0
+            self.search_scroll_offset = 0
+        self._adjust_viewport('search')
+
     def read_key(self) -> str:
         # (Same as previous version)
         fd = sys.stdin.fileno()
         old_settings = termios.tcgetattr(fd)
         try:
             tty.setcbreak(fd)
-            char = sys.stdin.read(1)
+            # Read escape sequences directly from the terminal. Using buffered
+            # sys.stdin reads here can consume the arrow-key sequence before
+            # select() checks the file descriptor, making arrows look like Esc.
+            char = os.read(fd, 1).decode('utf-8', errors='ignore')
             if char == '\x1b':
-                seq = sys.stdin.read(2)
+                if not select.select([fd], [], [], 0.05)[0]:
+                    return "esc"
+                seq = os.read(fd, 2).decode('ascii', errors='ignore')
                 if seq in ('[5', '[6'):
-                    if sys.stdin.read(1) == '~':
+                    if os.read(fd, 1) == b'~':
                         return "page_up" if seq == '[5' else "page_down"
                 if seq == '[A': return "up"
                 if seq == '[B': return "down"
                 if seq == '[D': return "left"
                 if seq == '[C': return "right"
+                return "esc"
             if char in ['\r', '\n']: return "enter"
+            if char in ['\x7f', '\b']: return "backspace"
             return char
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
     def handle_input(self, key: str):
         # (Same as previous version, but now interacts with sorted list)
-        if key in ("up", "down", "b", "left", "enter"):
+        if key in ("up", "down", "b", "left", "right", "enter"):
             self.details_scroll_offset = 0
+        if self.search_active:
+            self.handle_search_input(key)
+            return
+        if key == "/":
+            self.start_search()
+            return
         if key == "q":
             self.exit_app = True
             return
 
         if self.view_mode == "categories":
+            previous_category_index = self.active_category_index
             if key == "up": self.active_category_index = max(0, self.active_category_index - 1)
             elif key == "down": self.active_category_index = min(len(self.categories) - 1, self.active_category_index + 1)
-            elif key == "enter":
+            elif key in ("enter", "right"):
                 if self.get_current_services():
                     self.view_mode = "services"
                     self.active_service_index = 0
+                    self.service_scroll_offset = 0
+            if self.active_category_index != previous_category_index:
+                self.active_service_index = 0
+                self.service_scroll_offset = 0
             self._adjust_viewport('category')
         
         elif self.view_mode == "services":
@@ -5545,7 +5641,12 @@ class ServiceManagerTUI:
         layout = Layout()
         layout.split(Layout(self.draw_header(), size=3), Layout(name="main"), Layout(self.draw_footer(), size=3))
         main_view = Layout()
-        main_view.split_row(self.draw_service_list() if self.view_mode == "services" else self.draw_category_list(), self.draw_details_view())
+        if self.search_active:
+            main_view.split_row(self.draw_category_list(), self.draw_search_results())
+        elif self.view_mode == "categories":
+            main_view.update(self.draw_category_service_view())
+        else:
+            main_view.split_row(self.draw_service_list(), self.draw_details_view())
         layout["main"].update(main_view)
         return Panel(layout, border_style="dim")
 
@@ -5555,8 +5656,9 @@ class ServiceManagerTUI:
 
     def draw_footer(self) -> Panel:
         # (Same as previous version)
-        if self.view_mode == "categories": instructions = "[b]↑/↓[/b]: Navigate | [b]Enter[/b]: Select | [b]Q[/b]: Quit"
-        else: instructions = "[b]↑/↓[/b]: Move | [b]Space[/b]: Toggle | [b]Enter[/b]: Apply | [b]PgUp/Dn[/b]: Details | [b]B[/b]: Back"
+        if self.search_active: instructions = "[b]Type[/b]: Search | [b]↑/↓[/b]: Results | [b]Enter/→[/b]: Select | [b]Esc[/b]: Cancel"
+        elif self.view_mode == "categories": instructions = "[b]↑/↓[/b]: Categories | [b]Enter/→[/b]: Services | [b]/[/b]: Search | [b]Q[/b]: Quit"
+        else: instructions = "[b]↑/↓[/b]: Move | [b]Space[/b]: Toggle | [b]Enter[/b]: Apply | [b]/[/b]: Search | [b]B/←[/b]: Back"
         return Panel(Text.from_markup(instructions, justify="center"), title="Controls")
 
     def draw_category_list(self) -> Panel:
@@ -5568,8 +5670,74 @@ class ServiceManagerTUI:
         for i in range(start, end):
             category, count = self.categories[i], len(self.services_data.get(self.categories[i], {}))
             style = "black on green" if i == self.active_category_index else ""
-            table.add_row(Text(f"{category} ({count})", style=style))
+            table.add_row(Text(f"{strip_leading_emoji(category)} ({count})", style=style))
         return Panel(table, title="Categories", border_style="blue")
+
+    def _status_icon(self, info) -> Tuple[str, str]:
+        """Return the status icon and its style for a service."""
+        display_status = info["status"]
+        if "pending_status" in info and info["pending_status"] != info.get("enabled_status", info["status"]):
+            return "🔄", "yellow"
+        if display_status == "running":
+            return "🟢", "green"
+        if display_status in ("enabled", "loaded"):
+            return "🟡", "green"
+        if display_status == "disabled":
+            return "🔴", "red"
+        return "⚪", "dim"
+
+    def draw_category_service_view(self):
+        """Draw categories and their services side by side in a single bordered table.
+
+        A single table with one column per list avoids the doubled ``││`` border that
+        two adjacent Panels produce.
+        """
+        categories = self.categories
+        services = self.get_current_services()
+        category_name = self.categories[self.active_category_index]
+
+        table = Table(
+            show_header=True,
+            box=box.ROUNDED,
+            padding=(0, 1),
+            header_style="bold blue",
+            expand=True,
+        )
+        table.add_column("Categories", ratio=1, no_wrap=True, overflow="ellipsis")
+        # Emoji have ambiguous terminal widths, so keep the header plain to avoid
+        # shifting the column border by a cell.
+        header_category = strip_leading_emoji(category_name)
+        table.add_column(f"Services in {header_category}", ratio=1, no_wrap=True, overflow="ellipsis")
+
+        # The header row and its separator line sit inside the main region, so the
+        # content rows fill the remaining space exactly.
+        available_height = self.viewport_height
+        cat_start = self.category_scroll_offset
+        svc_start = self.service_scroll_offset
+
+        for row in range(available_height):
+            cat_idx = cat_start + row
+            svc_idx = svc_start + row
+
+            if cat_idx < len(categories):
+                category = categories[cat_idx]
+                count = len(self.services_data.get(category, {}))
+                cat_style = "black on green" if cat_idx == self.active_category_index else ""
+                cat_cell = Text(f"{strip_leading_emoji(category)} ({count})", style=cat_style)
+            else:
+                cat_cell = Text()
+
+            if svc_idx < len(services):
+                name = services[svc_idx]
+                info = self.services_data[category_name][name]
+                status_icon, status_style = self._status_icon(info)
+                svc_cell = Text(f" {status_icon} {name}", style=status_style)
+            else:
+                svc_cell = Text()
+
+            table.add_row(cat_cell, svc_cell)
+
+        return table
 
     def draw_service_list(self) -> Panel:
         """Draws the list of services with 3-tier status icons."""
@@ -5586,24 +5754,34 @@ class ServiceManagerTUI:
         for i in range(start, end):
             name = services[i]
             info = self.services_data[category_name][name]
-            display_status = info["status"]
-            
-            if "pending_status" in info and info["pending_status"] != info.get("enabled_status", info["status"]):
-                status_icon, status_style = "🔄", "yellow"
-            elif display_status == "running":
-                status_icon, status_style = "🟢", "green"
-            elif display_status in ("enabled", "loaded"):
-                status_icon, status_style = "🟡", "green"
-            elif display_status == "disabled":
-                status_icon, status_style = "🔴", "red"
-            else:
-                status_icon, status_style = "⚪", "dim"
-
-            style = "black on yellow" if i == self.active_service_index else ""
+            status_icon, status_style = self._status_icon(info)
+            style = "black on yellow" if self.view_mode == "services" and i == self.active_service_index else ""
             table.add_row(Text(f" {status_icon}", style=status_style), Text(f" {name}", style=style))
 
         title = f"Services in {category_name}"
         return Panel(table, title=title, border_style="blue")
+
+    def draw_search_results(self) -> Panel:
+        """Draw case-insensitive service matches from all categories."""
+        results = self.get_search_results()
+        title = Text(f'Search: "{self.search_query}" ({len(results)})')
+        if not self.search_query:
+            return Panel(Text("Type a service name to search all categories.", justify="center", style="dim"), title=title, border_style="yellow")
+        if not results:
+            return Panel(Text("No matching services.", justify="center", style="dim"), title=title, border_style="yellow")
+
+        table = Table(show_header=False, box=None, padding=(0, 0), show_edge=False)
+        table.add_column(width=3, min_width=3, max_width=3, no_wrap=True)
+        table.add_column(no_wrap=True, overflow="ellipsis", max_width=max(1, (self.console.width - 4) // 2 - 7))
+        start = self.search_scroll_offset
+        end = min(start + self.viewport_height, len(results))
+        for i in range(start, end):
+            category_name, service_name = results[i]
+            info = self.services_data[category_name][service_name]
+            status_icon, status_style = self._status_icon(info)
+            style = "black on yellow" if i == self.search_result_index else ""
+            table.add_row(Text(f" {status_icon}", style=status_style), Text(f" {service_name}", style=style))
+        return Panel(table, title=title, border_style="yellow")
 
     def draw_details_view(self) -> Panel:
         """Draws the details view with 3-tier status text."""

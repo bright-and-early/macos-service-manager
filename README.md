@@ -56,8 +56,16 @@ sudo .venv/bin/python3 manage-services.tui.py
 
 ## Applying changes
 
-Select a service, press **Space** to toggle its pending enabled/disabled state,
-then press **Enter** and confirm with **y**. Disabling first records the persistent
+Use **Up/Down** to browse categories; their services appear immediately on the
+right. Press **Enter** or **Right Arrow** to move into the service list, then use
+**Up/Down** to select a service. Press **Space** to toggle its pending
+enabled/disabled state, then press **Enter** and confirm with **y**. Use **B** or
+**Left Arrow** to return to the categories.
+
+Press **/** from either list to search service names across all categories. Results
+update as you type; use **Up/Down** to choose a match and **Enter** or **Right
+Arrow** to open it. **Backspace** edits the query and **Escape** cancels the search.
+Disabling first records the persistent
 launchd override, then unloads the job from its discovered domain (`system`,
 `gui/<uid>`, or `user/<uid>`). The manager verifies both results before reporting
 success. Errors remain visible until you press a key; a rescan shows actual state.
